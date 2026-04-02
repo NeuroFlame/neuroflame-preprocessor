@@ -385,26 +385,43 @@ async function removeDir(dirPath) {
   await fs.rm(dirPath, { recursive: true, force: true })
 }
 
+function isPathWithinRoot(rootPath, candidatePath) {
+  const relativePath = path.relative(rootPath, candidatePath)
+  return relativePath !== '' && !relativePath.startsWith('..') && !path.isAbsolute(relativePath)
+}
+
+function toPosixPath(nativePath) {
+  return nativePath.split(path.sep).join('/')
+}
+
+function buildExternalStagePath(sourcePath) {
+  const hash = crypto.createHash('sha1').update(sourcePath).digest('hex').slice(0, 12)
+  const baseName = path.basename(sourcePath) || 'file'
+  return path.posix.join('_external', hash, baseName)
+}
+
 async function stageCovariateFiles(inputData, inputRoot, runInputDir, useHardLinks) {
   const covariates = inputData.covariates
   if (!covariates || typeof covariates !== 'object' || Array.isArray(covariates)) {
     return {
       files: [],
       useAlternateDataMount: false,
+      usedFileCopies: false,
+      runtimeInputData: inputData,
     }
   }
 
-  const fileEntries = Object.keys(covariates)
-  let useAlternateDataMount = !useHardLinks
-  for (const relativeFile of fileEntries) {
-    const sourcePath = path.isAbsolute(relativeFile) ? relativeFile : path.resolve(inputRoot, relativeFile)
-    const targetPath = path.join(runInputDir, relativeFile)
+  const fileEntries = Object.entries(covariates)
+  const stagedCovariates = {}
+  let useAlternateDataMount = false
+  let usedFileCopies = false
+
+  for (const [fileRef, metadata] of fileEntries) {
+    const sourcePath = path.isAbsolute(fileRef) ? fileRef : path.resolve(inputRoot, fileRef)
     const sourceExists = await exists(sourcePath)
     if (!sourceExists) {
       throw new Error(`Missing covariate file: ${sourcePath}`)
     }
-
-    await ensureDir(path.dirname(targetPath))
 
     const stats = await fs.stat(sourcePath)
     if (!stats.isFile()) {
@@ -412,29 +429,46 @@ async function stageCovariateFiles(inputData, inputRoot, runInputDir, useHardLin
     }
 
     const sourceRelativeToRoot = path.relative(inputRoot, sourcePath)
-    if (sourceRelativeToRoot.startsWith('..') || path.isAbsolute(sourceRelativeToRoot)) {
-      throw new Error(`File is outside input root: ${sourcePath}`)
-    }
-    const posixRelative = sourceRelativeToRoot.split(path.sep).join('/')
+    const withinInputRoot = isPathWithinRoot(inputRoot, sourcePath)
+    const stagedRelativePath = withinInputRoot
+      ? toPosixPath(sourceRelativeToRoot)
+      : buildExternalStagePath(sourcePath)
+    const targetPath = path.join(runInputDir, ...stagedRelativePath.split('/'))
+
+    await ensureDir(path.dirname(targetPath))
 
     if (useHardLinks) {
       try {
         await fs.link(sourcePath, targetPath)
       } catch (error) {
         if (error.code === 'EXDEV') {
-          throw new Error(`Cannot hard-link across filesystems: ${sourcePath}. Re-run without --hard-links.`)
+          await fs.copyFile(sourcePath, targetPath)
+          usedFileCopies = true
+        } else {
+          throw error
         }
-        throw error
       }
-    } else {
+    } else if (withinInputRoot) {
+      const posixRelative = toPosixPath(sourceRelativeToRoot)
       const symlinkTarget = `${ALT_DATA_MOUNT_OUT}/${posixRelative}`
       await fs.symlink(symlinkTarget, targetPath)
+      useAlternateDataMount = true
+    } else {
+      await fs.copyFile(sourcePath, targetPath)
+      usedFileCopies = true
     }
+
+    stagedCovariates[stagedRelativePath] = metadata
   }
 
   return {
-    files: fileEntries,
+    files: fileEntries.map(([fileRef]) => fileRef),
     useAlternateDataMount,
+    usedFileCopies,
+    runtimeInputData: {
+      ...inputData,
+      covariates: stagedCovariates,
+    },
   }
 }
 
@@ -855,6 +889,58 @@ async function waitForWebSocket(url, timeoutMs) {
   throw new Error(`Timed out waiting for websocket server at ${url}`)
 }
 
+async function waitForWebSocketOrEarlyExit({ url, timeoutMs, child, runtimeLabel }) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+
+    const cleanup = () => {
+      child.removeListener('close', onClose)
+      child.removeListener('error', onError)
+    }
+
+    const settleResolve = (socket) => {
+      if (settled) {
+        try {
+          socket?.close()
+        } catch {}
+        return
+      }
+      settled = true
+      cleanup()
+      resolve(socket)
+    }
+
+    const settleReject = (error) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      reject(error)
+    }
+
+    const onClose = (code, signal) => {
+      const suffix = code !== null && code !== undefined
+        ? `exit code ${code}`
+        : signal
+          ? `signal ${signal}`
+          : 'an unknown status'
+      settleReject(new Error(`${runtimeLabel} exited before the websocket server became ready (${suffix}).`))
+    }
+
+    const onError = (error) => {
+      settleReject(new Error(`${runtimeLabel} failed before the websocket server became ready: ${error.message}`))
+    }
+
+    child.once('close', onClose)
+    child.once('error', onError)
+
+    waitForWebSocket(url, timeoutMs)
+      .then((socket) => settleResolve(socket))
+      .catch((error) => settleReject(error))
+  })
+}
+
 async function runMessage(socket, message, timeoutMs) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -896,6 +982,74 @@ async function dockerReady() {
     child.on('close', (code) => resolve(code === 0))
     child.on('error', () => resolve(false))
   })
+}
+
+async function dockerImageExists(image) {
+  return new Promise((resolve) => {
+    const child = spawn('docker', ['image', 'inspect', image], { stdio: 'ignore' })
+    child.on('close', (code) => resolve(code === 0))
+    child.on('error', () => resolve(false))
+  })
+}
+
+async function ensureDockerImage(image) {
+  if (await dockerImageExists(image)) {
+    return { pulled: false }
+  }
+
+  await new Promise((resolve, reject) => {
+    console.log('Docker image not present locally. Pulling before container startup; first run can take several minutes.')
+    const child = spawn('docker', ['pull', image], { stdio: ['ignore', 'pipe', 'pipe'] })
+
+    child.stdout.on('data', (chunk) => {
+      process.stdout.write(`[docker-pull] ${chunk.toString()}`)
+    })
+    child.stderr.on('data', (chunk) => {
+      process.stdout.write(`[docker-pull] ${chunk.toString()}`)
+    })
+    child.on('error', (error) => reject(error))
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve()
+      } else {
+        reject(new Error(`docker pull failed with exit code ${code}`))
+      }
+    })
+  })
+
+  if (!(await dockerImageExists(image))) {
+    throw new Error(`Docker reported a successful pull, but the image is still not available locally: ${image}`)
+  }
+
+  return { pulled: true }
+}
+
+async function ensureRuntimeImage({ useSingularity, image, cwd }) {
+  if (useSingularity) {
+    const singularityInfo = await ensureSingularityImage(
+      image,
+      path.join(cwd, OUTPUT_ROOT_DIR, 'images')
+    )
+    if (singularityInfo.pulled) {
+      console.log(`Pulled singularity image: ${singularityInfo.imagePath}`)
+    } else {
+      console.log(`Using cached singularity image: ${singularityInfo.imagePath}`)
+    }
+    return { singularityInfo }
+  }
+
+  if (!(await dockerReady())) {
+    throw new Error('Docker is not available. Please install/start Docker and try again.')
+  }
+
+  const dockerImageInfo = await ensureDockerImage(image)
+  if (dockerImageInfo.pulled) {
+    console.log(`Pulled docker image: ${image}`)
+  } else {
+    console.log(`Using cached docker image: ${image}`)
+  }
+
+  return { singularityInfo: null }
 }
 
 function hasExplicitInputArgs(args) {
@@ -1195,6 +1349,120 @@ async function runComputationHelpMode({ cwd, requestedPreprocessId = null }) {
   ].join('\n'))
 }
 
+async function runPreparedComputation({
+  preprocessId,
+  image,
+  workspace,
+  preRunConfig,
+  message,
+  inputRoot,
+  useSingularity,
+  cwd,
+  args,
+}) {
+  const { singularityInfo } = await ensureRuntimeImage({ useSingularity, image, cwd })
+  const hostPort = randomPort()
+  const containerPort = useSingularity ? hostPort : FIXED_CONTAINER_PORT
+  const timeoutMs = FIXED_TIMEOUT_MS
+
+  const inputMountRoot = path.join(workspace, 'input')
+  const outputMountRoot = path.join(workspace, 'output')
+  await Promise.all([ensureDir(workspace), ensureDir(inputMountRoot), ensureDir(outputMountRoot)])
+  const preRunCopyPath = await writePreRunCopy(workspace, preRunConfig)
+
+  const runInputDir = inputMountRoot
+  const runOutputDir = outputMountRoot
+  await Promise.all([removeDir(runInputDir), removeDir(runOutputDir)])
+  await Promise.all([ensureDir(runInputDir), ensureDir(runOutputDir)])
+
+  console.log('Preparing input files...')
+  const hardLinkPreference = resolveHardLinkPreference(args)
+  if (hardLinkPreference.autoEnabled) {
+    console.log('Windows detected: using hard-link input staging for Docker compatibility.')
+  }
+  const staging = await stageCovariateFiles(
+    message.data.input,
+    inputRoot,
+    runInputDir,
+    hardLinkPreference.useHardLinks
+  )
+  if (staging.usedFileCopies) {
+    console.log('Some input files were copied into the workspace because direct links were not possible.')
+  }
+  console.log(`Staged ${staging.files.length} covariate file(s).`)
+
+  const runtimeMessage = {
+    ...message,
+    data: {
+      ...message.data,
+      input: staging.runtimeInputData,
+    },
+  }
+
+  console.log(`Starting ${useSingularity ? 'singularity' : 'docker'} container ${image}...`)
+  const containerName = `nfpreprocessor-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+  const container = useSingularity
+    ? spawnSingularityRun({
+      singularityBinary: singularityInfo.singularityBinary,
+      imagePath: singularityInfo.imagePath,
+      hostPort,
+      mountRoot: workspace,
+      alternateDataMountRoot: staging.useAlternateDataMount ? inputRoot : null,
+    })
+    : spawnDockerRun({
+      image,
+      containerName,
+      hostPort,
+      containerPort,
+      mountRoot: workspace,
+      alternateDataMountRoot: staging.useAlternateDataMount ? inputRoot : null,
+    })
+  const stopStatsDisplay = useSingularity
+    ? startProcessTreeStatsDisplay(container.pid)
+    : startStatsDisplay(containerName)
+
+  let response
+  let socket
+  try {
+    socket = await waitForWebSocketOrEarlyExit({
+      url: `ws://127.0.0.1:${hostPort}`,
+      timeoutMs: Math.min(timeoutMs, 120000),
+      child: container,
+      runtimeLabel: useSingularity ? `${singularityInfo.singularityBinary} process` : 'Docker container process',
+    })
+    response = await runMessage(socket, runtimeMessage, timeoutMs)
+  } finally {
+    stopStatsDisplay()
+    try {
+      socket?.close()
+    } catch {}
+    if (!useSingularity) {
+      await stopContainer(containerName)
+    }
+    container.kill('SIGTERM')
+  }
+
+  const responsePath = path.join(runOutputDir, 'runner-response.json')
+  await fs.writeFile(responsePath, `${JSON.stringify(response, null, 2)}\n`)
+
+  console.log('---')
+  console.log('Run complete.')
+  console.log(`Preprocessor: ${preprocessId}`)
+  console.log(`Runtime: ${useSingularity ? 'singularity' : 'docker'}`)
+  console.log(`Image: ${image}`)
+  console.log(`Workspace: ${workspace}`)
+  console.log(`Output directory: ${runOutputDir}`)
+  console.log(`Pre-run copy: ${preRunCopyPath}`)
+  console.log(`Runner response: ${responsePath}`)
+  console.log(`Result type: ${response.type}`)
+  if (response.type === 'stdout') {
+    console.log(JSON.stringify(response.data, null, 2))
+  } else {
+    process.stderr.write(`${JSON.stringify(response, null, 2)}\n`)
+    process.exitCode = 1
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   const helpTopic = normalizeHelpTopic(args.help || args.h)
@@ -1216,118 +1484,12 @@ async function main() {
     if (!guidedRun) {
       return
     }
-
-    const {
-      preprocessId,
-      image,
-      workspace,
-      preRunConfig,
-      message,
-      inputRoot,
-    } = guidedRun
-
-    const useSingularity = args.singularity === 'true'
-    let singularityInfo = null
-    if (useSingularity) {
-      singularityInfo = await ensureSingularityImage(
-        image,
-        path.join(cwd, OUTPUT_ROOT_DIR, 'images')
-      )
-      if (singularityInfo.pulled) {
-        console.log(`Pulled singularity image: ${singularityInfo.imagePath}`)
-      } else {
-        console.log(`Using cached singularity image: ${singularityInfo.imagePath}`)
-      }
-    } else if (!(await dockerReady())) {
-      throw new Error('Docker is not available. Please install/start Docker and try again.')
-    }
-
-    const hostPort = randomPort()
-    const containerPort = useSingularity ? hostPort : FIXED_CONTAINER_PORT
-    const timeoutMs = FIXED_TIMEOUT_MS
-
-    const data = message.data
-
-    const inputMountRoot = path.join(workspace, 'input')
-    const outputMountRoot = path.join(workspace, 'output')
-    await Promise.all([ensureDir(workspace), ensureDir(inputMountRoot), ensureDir(outputMountRoot)])
-    const preRunCopyPath = await writePreRunCopy(workspace, preRunConfig)
-
-    const runInputDir = inputMountRoot
-    const runOutputDir = outputMountRoot
-    await Promise.all([removeDir(runInputDir), removeDir(runOutputDir)])
-    await Promise.all([ensureDir(runInputDir), ensureDir(runOutputDir)])
-
-    console.log('Preparing input files...')
-    const hardLinkPreference = resolveHardLinkPreference(args)
-    if (hardLinkPreference.autoEnabled) {
-      console.log('Windows detected: using hard-link input staging for Docker compatibility.')
-    }
-    const staging = await stageCovariateFiles(
-      data.input,
-      inputRoot,
-      runInputDir,
-      hardLinkPreference.useHardLinks
-    )
-    console.log(`Staged ${staging.files.length} covariate file(s).`)
-    console.log(`Starting ${useSingularity ? 'singularity' : 'docker'} container ${image}...`)
-
-    const containerName = `nfpreprocessor-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
-    const container = useSingularity
-      ? spawnSingularityRun({
-        singularityBinary: singularityInfo.singularityBinary,
-        imagePath: singularityInfo.imagePath,
-        hostPort,
-        mountRoot: workspace,
-        alternateDataMountRoot: staging.useAlternateDataMount ? inputRoot : null,
-      })
-      : spawnDockerRun({
-        image,
-        containerName,
-        hostPort,
-        containerPort,
-        mountRoot: workspace,
-        alternateDataMountRoot: staging.useAlternateDataMount ? inputRoot : null,
-      })
-    const stopStatsDisplay = useSingularity
-      ? startProcessTreeStatsDisplay(container.pid)
-      : startStatsDisplay(containerName)
-
-    let response
-    let socket
-    try {
-      socket = await waitForWebSocket(`ws://127.0.0.1:${hostPort}`, Math.min(timeoutMs, 120000))
-      response = await runMessage(socket, message, timeoutMs)
-    } finally {
-      stopStatsDisplay()
-      try {
-        socket?.close()
-      } catch {}
-      if (!useSingularity) {
-        await stopContainer(containerName)
-      }
-      container.kill('SIGTERM')
-    }
-
-    const responsePath = path.join(runOutputDir, 'runner-response.json')
-    await fs.writeFile(responsePath, `${JSON.stringify(response, null, 2)}\n`)
-
-    console.log('---')
-    console.log('Run complete.')
-    console.log(`Preprocessor: ${preprocessId}`)
-    console.log(`Runtime: ${useSingularity ? 'singularity' : 'docker'}`)
-    console.log(`Image: ${image}`)
-    console.log(`Workspace: ${workspace}`)
-    console.log(`Output directory: ${runOutputDir}`)
-    console.log(`Pre-run copy: ${preRunCopyPath}`)
-    console.log(`Runner response: ${responsePath}`)
-    console.log(`Result type: ${response.type}`)
-    if (response.type === 'stdout') {
-      console.log(JSON.stringify(response.data, null, 2))
-    } else {
-      process.stderr.write(`${JSON.stringify(response, null, 2)}\n`)
-      process.exitCode = 1
-    }
+    await runPreparedComputation({
+      ...guidedRun,
+      useSingularity: args.singularity === 'true',
+      cwd,
+      args,
+    })
     return
   }
 
@@ -1348,8 +1510,6 @@ async function main() {
   let inputRoot = path.resolve(cwd, '.')
   const mode = FIXED_MODE
   const iteration = FIXED_ITERATION
-  const hostPort = randomPort()
-  const timeoutMs = FIXED_TIMEOUT_MS
 
   let message
   let preRunConfig
@@ -1395,104 +1555,17 @@ async function main() {
     return
   }
 
-  const useSingularity = args.singularity === 'true'
-  const containerPort = useSingularity ? hostPort : FIXED_CONTAINER_PORT
-  let singularityInfo = null
-  if (useSingularity) {
-    singularityInfo = await ensureSingularityImage(
-      image,
-      path.join(cwd, OUTPUT_ROOT_DIR, 'images')
-    )
-    if (singularityInfo.pulled) {
-      console.log(`Pulled singularity image: ${singularityInfo.imagePath}`)
-    } else {
-      console.log(`Using cached singularity image: ${singularityInfo.imagePath}`)
-    }
-  } else if (!(await dockerReady())) {
-    throw new Error('Docker is not available. Please install/start Docker and try again.')
-  }
-
-  const data = message.data
-  const inputMountRoot = path.join(workspace, 'input')
-  const outputMountRoot = path.join(workspace, 'output')
-  await Promise.all([ensureDir(workspace), ensureDir(inputMountRoot), ensureDir(outputMountRoot)])
-  const preRunCopyPath = await writePreRunCopy(workspace, preRunConfig)
-
-  const runInputDir = inputMountRoot
-  const runOutputDir = outputMountRoot
-  await Promise.all([removeDir(runInputDir), removeDir(runOutputDir)])
-  await Promise.all([ensureDir(runInputDir), ensureDir(runOutputDir)])
-
-  console.log('Preparing input files...')
-  const hardLinkPreference = resolveHardLinkPreference(args)
-  if (hardLinkPreference.autoEnabled) {
-    console.log('Windows detected: using hard-link input staging for Docker compatibility.')
-  }
-  const staging = await stageCovariateFiles(
-    data.input,
+  await runPreparedComputation({
+    preprocessId,
+    image,
+    workspace,
+    preRunConfig,
+    message,
     inputRoot,
-    runInputDir,
-    hardLinkPreference.useHardLinks
-  )
-  console.log(`Staged ${staging.files.length} covariate file(s).`)
-  console.log(`Starting ${useSingularity ? 'singularity' : 'docker'} container ${image}...`)
-
-  const containerName = `nfpreprocessor-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
-  const container = useSingularity
-    ? spawnSingularityRun({
-      singularityBinary: singularityInfo.singularityBinary,
-      imagePath: singularityInfo.imagePath,
-      hostPort,
-      mountRoot: workspace,
-      alternateDataMountRoot: staging.useAlternateDataMount ? inputRoot : null,
-    })
-    : spawnDockerRun({
-      image,
-      containerName,
-      hostPort,
-      containerPort,
-      mountRoot: workspace,
-      alternateDataMountRoot: staging.useAlternateDataMount ? inputRoot : null,
-    })
-  const stopStatsDisplay = useSingularity
-    ? startProcessTreeStatsDisplay(container.pid)
-    : startStatsDisplay(containerName)
-
-  let response
-  let socket
-  try {
-    socket = await waitForWebSocket(`ws://127.0.0.1:${hostPort}`, Math.min(timeoutMs, 120000))
-    response = await runMessage(socket, message, timeoutMs)
-  } finally {
-    stopStatsDisplay()
-    try {
-      socket?.close()
-    } catch {}
-    if (!useSingularity) {
-      await stopContainer(containerName)
-    }
-    container.kill('SIGTERM')
-  }
-
-  const responsePath = path.join(runOutputDir, 'runner-response.json')
-  await fs.writeFile(responsePath, `${JSON.stringify(response, null, 2)}\n`)
-
-  console.log('---')
-  console.log('Run complete.')
-  console.log(`Preprocessor: ${preprocessId}`)
-  console.log(`Runtime: ${useSingularity ? 'singularity' : 'docker'}`)
-  console.log(`Image: ${image}`)
-  console.log(`Workspace: ${workspace}`)
-  console.log(`Output directory: ${runOutputDir}`)
-  console.log(`Pre-run copy: ${preRunCopyPath}`)
-  console.log(`Runner response: ${responsePath}`)
-  console.log(`Result type: ${response.type}`)
-  if (response.type === 'stdout') {
-    console.log(JSON.stringify(response.data, null, 2))
-  } else {
-    process.stderr.write(`${JSON.stringify(response, null, 2)}\n`)
-    process.exitCode = 1
-  }
+    useSingularity: args.singularity === 'true',
+    cwd,
+    args,
+  })
 }
 
 main().catch((error) => {
